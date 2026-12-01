@@ -1,0 +1,161 @@
+- name: Configure primary database (VM1)
+  hosts: vm1
+  tasks:
+    - name: Install PostgreSQL
+      apt:
+        name: [postgresql, postgresql-contrib]
+        state: present
+        update_cache: yes
+
+    - name: Allow ansible to run sudo without password
+      copy:
+        dest: /etc/sudoers.d/ansible
+        content: "ansible ALL=(ALL) NOPASSWD: ALL\n"
+        mode: '0440'
+        validate: '/usr/sbin/visudo -cf %s'
+
+    - name: Copy postgresql.conf
+      copy:
+        src: config-postgresql
+        dest: "/etc/postgresql/{{ pg_version }}/main/postgresql.conf"
+        owner: postgres
+        group: postgres
+
+    - name: Copy pg_hba.conf
+      copy:
+        src: pg_hba.conf
+        dest: "/etc/postgresql/{{ pg_version }}/main/pg_hba.conf"
+        owner: postgres
+        group: postgres
+
+    - name: Restart PostgreSQL after config copy
+      service:
+        name: postgresql
+        state: restarted
+
+    - name: Create log directory
+      file:
+        path: /var/log/postgresql
+        state: directory
+        owner: postgres
+        group: postgres
+
+    - name: Ensure PostgreSQL is running
+      service:
+        name: postgresql
+        state: started
+
+    - name: Create database contacts_db
+      shell: sudo -u postgres psql -tc "SELECT 1 FROM pg_database WHERE datname='contacts_db'" | grep -q 1 || sudo -u postgres createdb contacts_db
+
+    - name: Create replicator user
+      shell: sudo -u postgres psql -tc "SELECT 1 FROM pg_roles WHERE rolname='replicator'" | grep -q 1 || sudo -u postgres psql -c "CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '{{ repl_pass }}'"
+
+    - name: Create replication slot
+      shell: sudo -u postgres psql -tc "SELECT 1 FROM pg_replication_slots WHERE slot_name='replica_slot'" | grep -q 1 || sudo -u postgres psql -c "SELECT pg_create_physical_replication_slot('replica_slot')"
+
+    - name: Create tables
+      shell: |
+        sudo -u postgres psql -d contacts_db -c "CREATE TABLE IF NOT EXISTS emails (id SERIAL PRIMARY KEY, email TEXT NOT NULL);"
+        sudo -u postgres psql -d contacts_db -c "CREATE TABLE IF NOT EXISTS phone_numbers (id SERIAL PRIMARY KEY, phone_number TEXT NOT NULL);"
+
+  handlers:
+    - name: restart pg
+      service:
+        name: postgresql
+        state: restarted
+
+- name: Configure replica database (VM2)
+  hosts: vm2
+  tasks:
+    - name: Install PostgreSQL
+      apt:
+        name: [postgresql, postgresql-contrib]
+        state: present
+        update_cache: yes
+
+    - name: Stop PostgreSQL
+      service:
+        name: postgresql
+        state: stopped
+
+    - name: Clean data directory
+      file:
+        path: "/var/lib/postgresql/{{ pg_version }}/main"
+        state: absent
+
+    - name: Copy pgpass file
+      copy:
+        src: pgpass
+        dest: /var/lib/postgresql/.pgpass
+        owner: postgres
+        group: postgres
+        mode: '0600'
+
+    - name: Run pg_basebackup from primary
+      shell: >
+        su -s /bin/bash postgres -c
+        "pg_basebackup -h {{ hostvars['vm1'].ansible_host }} -U replicator -D /var/lib/postgresql/{{ pg_version }}/main -Fp -Xs -P -R"
+
+    - name: Start PostgreSQL as standby
+      service:
+        name: postgresql
+        state: started
+
+- name: Configure and run Telegram bot (VM3)
+  hosts: vm3
+  tasks:
+    - name: Install required packages
+      apt:
+        name: [git, openssh-client, software-properties-common]
+        state: present
+        update_cache: yes
+
+    - name: Add deadsnakes PPA
+      apt_repository:
+        repo: ppa:deadsnakes/ppa
+        state: present
+        update_cache: yes
+
+    - name: Install Python 3.12
+      apt:
+        name: [python3.12, python3.12-venv, python3.12-dev, python3-pip]
+        state: present
+
+    - name: Clone bot code from docker branch
+      git:
+        repo: "{{ repo_url }}"
+        dest: /opt/tg_bot
+        version: docker
+        force: yes
+
+    - name: Replace docker exec with native psql
+      replace:
+        path: /opt/tg_bot/bot/bot.py
+        regexp: 'docker exec -i -u postgres db_primary '
+        replace: 'sudo -u postgres '
+
+    - name: Install pip for Python 3.12
+      shell: python3.12 -m ensurepip --upgrade
+
+    - name: Install python dependencies
+      shell: python3.12 -m pip install -r /opt/tg_bot/bot/requirements.txt
+
+    - name: Create .env for bot
+      copy:
+        dest: /opt/tg_bot/bot/.env
+        mode: '0600'
+        content: |
+          BOT_TOKEN={{ bot_token }}
+          SSH_HOST={{ hostvars['vm1'].ansible_host }}
+          SSH_USER=ansible
+          SSH_PASSWORD={{ ansible_password }}
+
+    - name: Stop old bot if running
+      shell: pkill -f '[b]ot.py' || true
+
+    - name: Start bot in background
+      shell: >
+        cd /opt/tg_bot/bot &&
+        set -a && . ./.env && set +a &&
+        nohup python3.12 bot.py </dev/null >/tmp/bot.log 2>&1 &

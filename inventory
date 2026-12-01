@@ -1,0 +1,11 @@
+[db1]
+vm1 ansible_host=192.168.213.153 ansible_user=ansible ansible_become=true
+
+[db2]
+vm2 ansible_host=192.168.213.152 ansible_user=ansible ansible_become=true
+
+[bot]
+vm3 ansible_host=192.168.213.154 ansible_user=ansible ansible_become=true
+
+[all:vars]
+pg_version=14
