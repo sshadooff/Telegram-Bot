@@ -146,10 +146,13 @@
         dest: /opt/tg_bot/bot/.env
         mode: '0600'
         content: |
-          BOT_TOKEN={{ bot_token }}
-          SSH_HOST={{ hostvars['vm1'].ansible_host }}
-          SSH_USER=ansible
-          SSH_PASSWORD={{ ansible_password }}
+          TOKEN={{ bot_token }}
+          RM_HOST={{ hostvars['vm1'].ansible_host }}
+          RM_PORT=22
+          RM_USER={{ hostvars['vm1'].ansible_user }}
+          RM_PASSWORD={{ ansible_password }}
+          REPL_PASSWORD={{ repl_pass }}
+          POSTGRES_PASSWORD={{ db_pass }}
 
     - name: Stop old bot if running
       shell: pkill -f '[b]ot.py' || true
